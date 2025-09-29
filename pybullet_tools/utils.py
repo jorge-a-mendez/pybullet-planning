@@ -1679,7 +1679,7 @@ def get_length(vec, norm=2):
     return np.linalg.norm(vec, ord=norm)
 
 def get_difference(p1, p2):
-    assert len(p1) == len(p2)
+    assert len(p1) == len(p2), f'{p1} and {p2} have different dimensions'
     return np.array(p2) - np.array(p1)
 
 def get_distance(p1, p2, **kwargs):
@@ -2799,7 +2799,17 @@ def create_obj(path, scale=1., mass=STATIC_MASS, color=GREY, **kwargs):
 
 Mesh = namedtuple('Mesh', ['vertices', 'faces'])
 mesh_count = count()
-TEMP_DIR = 'temp/'
+
+import secrets
+import string
+import os 
+
+def generate_random_string(length=10):
+    alphabet = string.ascii_letters + string.digits
+    return ''.join(secrets.choice(alphabet) for _ in range(length))
+
+TEMP_DIR = 'temp/' + generate_random_string() + '/'
+os.makedirs(TEMP_DIR, exist_ok=True)
 
 def create_mesh(mesh, under=True, **kwargs):
     # http://people.sc.fsu.edu/~jburkardt/data/obj/obj.html
@@ -2841,7 +2851,7 @@ def visual_shape_from_data(data, client=None):
                                radius=get_data_radius(data),
                                halfExtents=np.array(get_data_extents(data))/2,
                                length=get_data_height(data), # TODO: pybullet bug
-                               fileName=data.meshAssetFileName,
+                               fileName=data.meshAssetFileName.decode() if isinstance(data.meshAssetFileName, bytes) else data.meshAssetFileName,
                                meshScale=get_data_scale(data),
                                planeNormal=get_data_normal(data),
                                rgbaColor=data.rgbaColor,

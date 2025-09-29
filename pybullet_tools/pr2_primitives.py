@@ -4,6 +4,8 @@ import copy
 import pybullet as p
 import random
 import time
+import os
+from collections.abc import Iterable
 from itertools import islice, count
 
 import numpy as np
@@ -24,7 +26,12 @@ from .utils import invert, multiply, get_name, set_pose, get_link_pose, is_place
     add_segments, get_max_limit, link_from_name, BodySaver, get_aabb, Attachment, interpolate_poses, \
     plan_direct_joint_motion, has_gui, create_attachment, wait_for_duration, get_extend_fn, set_renderer, \
     get_custom_limits, all_between, get_unit_vector, wait_if_gui, \
-    set_base_values, euler_from_quat, INF, elapsed_time, get_moving_links, flatten_links, get_relative_pose
+    set_base_values, euler_from_quat, INF, elapsed_time, get_moving_links, flatten_links, get_relative_pose, \
+    get_center_extent, Euler, unit_pose, get_point, aabb2d_from_aabb, aabb_contains_aabb
+from .utils import Pose as PoseUtils
+
+from google import genai
+from google.genai import types
 
 BASE_EXTENT = 3.5 # 2.5
 BASE_LIMITS = (-BASE_EXTENT*np.ones(2), BASE_EXTENT*np.ones(2))
@@ -201,7 +208,14 @@ class GripperCommand(Command):
     def apply(self, state, **kwargs):
         joints = get_gripper_joints(self.robot, self.arm)
         start_conf = get_joint_positions(self.robot, joints)
-        end_conf = [self.position] * len(joints)
+        if isinstance(self.position, Iterable):
+            if len(self.position) == len(joints):
+                end_conf = list(self.position)
+            else:
+                assert len(self.position) == 1
+                end_conf = [self.position[0]] * len(joints)
+        else:
+            end_conf = [self.position] * len(joints)
         if self.teleport:
             path = [start_conf, end_conf]
         else:
@@ -334,9 +348,14 @@ def get_grasp_gen(problem, collisions=False, randomize=True):
                 filtered_grasps.append(grasp)
         if randomize:
             random.shuffle(filtered_grasps)
-        return [(g,) for g in filtered_grasps]
-        #for g in filtered_grasps:
-        #    yield (g,)
+        for g in filtered_grasps:
+           yield (g,)
+    return fn
+
+def get_grasp_list(*args, **kwargs):
+    gen_fn = get_grasp_gen(*args, **kwargs)
+    def fn(body):
+        return list(gen_fn(body))
     return fn
 
 ##################################################
@@ -356,23 +375,202 @@ def accelerate_gen_fn(gen_fn, max_attempts=1):
                     break
     return new_gen_fn
 
-def get_stable_gen(problem, collisions=True, **kwargs):
+def get_stable_gen(problem, collisions=True, llm_sampler=False, thinking_llm=False, llm_info=None, **kwargs):
     obstacles = problem.fixed if collisions else []
+    if llm_sampler:
+        assert llm_info is not None, "llm_info must be provided to track LLM usage statistics."
+        sys_msg = (
+            "You are highly skilled at geometric reasoning. You do an excellent job of finding "
+            "stable placements for objects on surfaces, taking into account the geometry of the object "
+            "and the surfaces. You are given a list of surfaces and an object, and you must find a stable "
+            "placement for the object on one of the surfaces. The placement must be stable, meaning that "
+            "the object is fully contained within the bounds of the surface. "
+            "You are not given the full geometry of the scene, but you will be given feedback of whether a "
+            "placement is stable and whether it collides with any of the fixed obstacles in the scene. "
+            "If you receive a second request for the same object and set of surfaces, it may be because "
+            "the previous placement collided with some non-fixed obstacle, which you must use "
+            "to learn about the geometry of the scene. You may reuse previous placements if they are stable, "
+            "but if a placement fails multiple times, it is likely that there is a collision that you are not "
+            "aware of, and you should try a different placement.\n\n"
+            "The geometry of the surfaces will be described as a list of axis-aligned bounding boxes (AABBs), "
+            "while the geometry of the object will be described in terms of the x and y dimensions of its "
+            "axis-aligned bounding box (AABB).\n\n"
+            "You never give up. No matter how many times you fail to provide a placement, or how many "
+            "valid placements you have already provided, you will always try to find a new placement.\n\n"
+            "Please return 50 stable placements for the object on the surfaces. A good strategy is to generate "
+            "a diverse set of placements that covers many positions and orientations that are likely stable. "
+            "Objects will be associated with IDs. If you have already placed an object with ID i, then when given "
+            "a request for an object with ID j you must avoid collision between objects i and j. "
+            "You can first describe your "
+            "knowledge of the scene and of geometry to help you come up with a placement. Please provide "
+            "your output in the following format (excluding the angle brackets and ellipsis, which are just for "
+            "illustration purposes). Be sure to include the parentheses '(' and ')'. "
+            "Do not bold or italicize or otherwise apply any extra formatting to the placement text. Do not provide "
+            "any numbers for placements in the list, or any reasoning  or comments for each placement below the 'Placements:' " 
+            "heading.  Use the following format for your response (angles must be in radians):\n\n"
+            "```\n<Explanation of the scene + your reasoning (optional)>\nPlacements:\n"
+            "(<surf_idx_1>, <theta_1, <x_1>, <y_1>)\n(<surf_idx_2>, <theta_2, <x_2>, <y_2>)\n...\n(<surf_idx_50>, <theta_50>, <x_50>, <y_50>)\n```"
+        )
+
+        print(sys_msg)
+        failure_history = []
+        success_history = []
+        geminiApiKey = os.environ['GEMINI_API_KEY']
+        client = genai.Client(api_key=geminiApiKey)
+        if thinking_llm:
+            thinking_config = types.ThinkingConfig(
+                include_thoughts=True,
+            )
+        else:
+            thinking_config = types.ThinkingConfig(
+                include_thoughts=False,
+                thinking_budget=0,  # No thinking budget for Gemini 2.5 Flash
+            )
+        chat = client.chats.create(
+            model="gemini-2.5-flash",
+            config=types.GenerateContentConfig(
+                system_instruction=sys_msg,
+                thinking_config=thinking_config,
+                seed=llm_info['seed']
+            )
+        )
+        chat_id = max(llm_info['chat_histories'].keys(), default=-1) + 1
+        chat.chat_id = chat_id
+        llm_info['chat_types'][chat_id] = 'sampling'
+
     def gen(body, surface):
+        nonlocal failure_history
+        nonlocal success_history
         # TODO: surface poses are being sampled in pr2_belief
         if surface is None:
             surfaces = problem.surfaces
         else:
             surfaces = [surface]
+        if llm_sampler:
+            surface_aabbs = [get_aabb(s) for s in surfaces]
+            center, extent = get_center_extent(body)
+            surface_str = "```\n" + \
+                "\n".join([f"{idx}: (({aabb[0][0]}, {aabb[0][1]}), ({aabb[1][0]}, {aabb[1][1]}))"
+                           for idx, aabb in enumerate(surface_aabbs)]) + "\n```"
+            body_str = f"`((ID: {body}) -- {extent[0]}, {extent[1]})`"
         while True:
-            surface = random.choice(surfaces) # TODO: weight by area
-            body_pose = sample_placement(body, surface, **kwargs)
-            if body_pose is None:
-                break
-            p = Pose(body, body_pose, surface)
-            p.assign()
-            if not any(pairwise_collision(body, obst) for obst in obstacles if obst not in {body, surface}):
-                yield (p,)
+            if llm_sampler:
+                prompt = ""
+                if len(success_history) > 0:
+                    prompt += (
+                        "The following successes were found from the previous request. These were "
+                        "placements that did not collide with fixed obstacles. You may use these as "
+                        "positive examples for future requests:\n\n"
+                        "```\n" + "\n".join(success_history) + "\n```\n\n"
+                    )
+                    # success_history = []
+                if len(failure_history) > 0:
+                    prompt += (
+                        "The following failures were found from the previous request. These were "
+                        "placements that collided with fixed obstacles or that were not stable. "
+                        "You may use these as negative examples for future requests:\n\n"
+                        "```\n" + "\n".join(failure_history) + "\n```\n\n"
+                    )
+                    # failure_history = []
+                prompt += (
+                    "New request:\n\nSurfaces ((lower_x, lower_y), (upper_x, upper_y)):\n\n" 
+                    f"{surface_str}\n\nObject extents (size_x, size_y): {body_str}.\n\n"
+                    "Please provide a valid placement for the object on one of the surfaces."
+                )
+                print(prompt)
+                start_time = time.time()
+                response = chat.send_message(prompt)
+                end_time = time.time()
+                input_tokens = response.usage_metadata.prompt_token_count
+                output_tokens = response.usage_metadata.candidates_token_count
+                thinking_tokens = response.usage_metadata.thoughts_token_count or 0
+                llm_info['sampling_input_tokens'] += input_tokens
+                llm_info['sampling_output_tokens'] += output_tokens
+                llm_info['sampling_thinking_tokens'] += thinking_tokens
+                llm_info['sampling_time'] += (end_time - start_time)
+                llm_info['chat_histories'][chat_id] = chat.get_history()
+                print(response.text)
+                placements_start = response.text.find("Placements:")
+                if placements_start == -1:
+                    print("No placements found in response")
+                    llm_info['num_no_samples_returned'] += 1
+                    break # LLM failed
+                placements_text = response.text[placements_start + len("Placements:"):].strip()
+                placement_lines = placements_text.split('\n')
+                print(f"Found {len(placement_lines)} placement lines in response")
+                for line in placement_lines:
+                    try:
+                        line = line.strip('() ')
+                        surf_idx, theta, x, y = map(float, line.split(','))
+                        surf_idx = int(surf_idx)
+                    except ValueError as err:
+                        print(f"Invalid placement line: {line}")
+                        print(f"Error: {err}")
+                        llm_info['num_samples_format_failures'] += 1
+                        continue
+                    rotation = Euler(yaw=theta)
+                    set_pose(body, multiply(PoseUtils(euler=rotation), unit_pose()))
+                    center, extent = get_center_extent(body)
+                    surf_aabb = surface_aabbs[surf_idx]
+                    z = (surf_aabb[1] + extent / 2.)[2] + 1e-3
+                    point = np.array([x, y, z]) + (get_point(body) - center)
+                    pose = multiply(PoseUtils(point, rotation), unit_pose())
+                    set_pose(body, pose)
+                    p = Pose(body, pose, surfaces[surf_idx])
+                    p.assign()
+                    current_obstacles = [obst for obst in obstacles if obst not in {body, surfaces[surf_idx]}]
+                    collision_list = [pairwise_collision(body, obst) for obst in current_obstacles]
+                    new_body_aabb = get_aabb(body)
+                    stable = aabb_contains_aabb(aabb2d_from_aabb(new_body_aabb), aabb2d_from_aabb(surf_aabb))
+                    if stable and not any(collision_list):
+                        success_history.append(f'(ID: {body}) -- ' + line.strip())
+                        print("Found valid placement, will yield: ", line.strip())
+                        llm_info['num_samples_used'] += 1
+                        yield (p,)
+                    elif not stable:
+                        unstable_str = (
+                            f" is not stable, as the AABB of the object (({new_body_aabb[0][0]}, {new_body_aabb[0][1]}), "
+                            f"({new_body_aabb[1][0]}, {new_body_aabb[1][1]})) is not contained in the AABB of the surface "
+                            f"(({surf_aabb[0][0]}, {surf_aabb[0][1]}), ({surf_aabb[1][0]}, {surf_aabb[1][1]})).\n"
+                        )
+                        failure_history.append((f'(ID: {body}) -- ' + line.strip() + unstable_str))
+                        llm_info['num_samples_not_stable'] += 1
+                    else:
+                        collision_aabbs = [get_aabb(obst) for idx, obst in enumerate(current_obstacles) if collision_list[idx]]
+                        collision_str = " collides with:\n\n```\n" + \
+                            "\n".join([f"{idx}: (({aabb[0][0]}, {aabb[0][1]}), ({aabb[1][0]}, {aabb[1][1]}))"
+                                       for idx, aabb in enumerate(collision_aabbs)]) + "\n```\n\n"
+                        failure_history.append((f'(ID: {body}) -- ' + line.strip() + collision_str))
+                        llm_info['num_samples_in_collision'] += 1
+                        
+                #############
+                llm_info['local_sampling_failures'] += 1
+                print("LLM sample failed:")
+                # body_pose = sample_placement(body, surfaces[surf_idx], **kwargs)
+                # if body_pose is None:
+                #     print("Calling the default sampler failed")
+                # p = Pose(body, body_pose, surfaces[surf_idx])
+                # p.assign(0)
+                # current_obstacles = [obst for obst in obstacles if obst not in {body, surfaces[surf_idx]}]
+                # collision_list = [pairwise_collision(body, obst) for obst in current_obstacles]
+                # if not any(collision_list):
+                #     print("Default sampler succeeded")
+                # else:
+                #     print("Default sampler failed:")
+                #     print(body, body_pose, surfaces[surf_idx], "Failed")
+                ############
+                        
+                        
+            else:
+                surface = random.choice(surfaces) # TODO: weight by area
+                body_pose = sample_placement(body, surface, **kwargs)
+                if body_pose is None:
+                    break
+                p = Pose(body, body_pose, surface)
+                p.assign()
+                if not any(pairwise_collision(body, obst) for obst in obstacles if obst not in {body, surface}):
+                    llm_info['num_samples_used'] += 1
+                    yield (p,)
     # TODO: apply the acceleration technique here
     return gen
 
@@ -403,6 +601,7 @@ def get_ir_sampler(problem, custom_limits={}, max_attempts=25, collisions=True, 
         approach_obstacles = {obst for obst in obstacles if not is_placement(obj, obst)}
         for _ in iterate_approach_path(robot, arm, gripper, pose, grasp, body=obj):
             if any(pairwise_collision(gripper, b) or pairwise_collision(obj, b) for b in approach_obstacles):
+                print("IR in iterate_approach_path sampler collisions:", {b: pairwise_collision(gripper, b) for b in approach_obstacles})
                 return
         gripper_pose = multiply(pose.value, invert(grasp.value)) # w_f_g = w_f_o * (g_f_o)^-1
         default_conf = arm_conf(arm, grasp.carry)
@@ -459,7 +658,7 @@ def get_ik_fn(problem, custom_limits={}, collisions=True, teleport=False):
         grasp_conf = pr2_inverse_kinematics(robot, arm, gripper_pose, custom_limits=custom_limits) #, upper_limits=USE_CURRENT)
                                             #nearby_conf=USE_CURRENT) # upper_limits=USE_CURRENT,
         if (grasp_conf is None) or any(pairwise_collision(robot, b) for b in obstacles): # [obj]
-            #print('Grasp IK failure', grasp_conf)
+            print('Grasp IK failure', grasp_conf, "collision?", {b: pairwise_collision(robot, b) for b in obstacles})
             #if grasp_conf is not None:
             #    print(grasp_conf)
             #    #wait_if_gui()
@@ -500,9 +699,9 @@ def get_ik_fn(problem, custom_limits={}, collisions=True, teleport=False):
 
 ##################################################
 
-def get_ik_ir_gen(problem, max_attempts=25, learned=True, teleport=False, **kwargs):
+def get_ik_ir_gen(problem, max_attempts=25, learned=True, teleport=False, max_ir_attempts=1, **kwargs):
     # TODO: compose using general fn
-    ir_sampler = get_ir_sampler(problem, learned=learned, max_attempts=1, **kwargs)
+    ir_sampler = get_ir_sampler(problem, learned=learned, max_attempts=max_ir_attempts, **kwargs)
     ik_fn = get_ik_fn(problem, teleport=teleport, **kwargs)
     def gen(*inputs):
         b, a, p, g = inputs
